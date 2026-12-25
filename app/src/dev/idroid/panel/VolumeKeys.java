@@ -9,7 +9,8 @@ abstract class VolumeKeys implements Runnable {
     // HID Usage Tables, Consumer page.
     static final int POWER = 0x30, VOLUME_UP = 0xE9, VOLUME_DOWN = 0xEA;
 
-    abstract void delay(boolean start);
+    /** Non-negative ms schedules run(); negative ms cancels a scheduled run(). */
+    abstract void delay(long ms);
     abstract void key(int usage, boolean down);
     // One outbox entry. Negative usages release the key.
     abstract void chord(int... changes);
@@ -29,25 +30,25 @@ abstract class VolumeKeys implements Runnable {
             if (!upHeld && !downHeld) state = State.IDLE;
             return;
         }
-        if (state == State.PENDING || (state == State.IDLE && tapCount > 0)) delay(false);
+        if (state == State.PENDING || (state == State.IDLE && tapCount > 0)) delay(-1);
         if (!down) {
-            boolean scheduleFlush = false;
+            long nextDelay = -1;
             if (state == State.PENDING) {
                 if (!canceled) {
                     if (defer) {
-                        scheduleFlush = handleTap(up);
+                        nextDelay = handleTap(up);
                     } else {
                         int usage = up ? VOLUME_UP : VOLUME_DOWN;
                         chord(usage, -usage);
                     }
                 } else {
-                    clearTaps();
+                    flushTaps();
                 }
             } else {
                 release(up);
             }
             state = upHeld || downHeld ? State.DRAIN : State.IDLE;
-            if (scheduleFlush && state == State.IDLE) delay(true);
+            if (nextDelay >= 0 && state == State.IDLE) delay(nextDelay);
         } else if (upHeld && downHeld) {
             flushTaps();
             // A late second button can arrive after volume has started. Never leave
@@ -68,11 +69,11 @@ abstract class VolumeKeys implements Runnable {
             }
             // A lone volume press would put the volume indicator in the screenshot (#2481).
             state = State.PENDING;
-            if (defer) delay(true); else run();
+            if (defer) delay(CHORD_MS); else run();
         }
     }
 
-    private boolean handleTap(boolean up) {
+    private long handleTap(boolean up) {
         long t = now();
         if (tapCount > 0 && (tapUp != up || (t - firstTapAt) > TRIPLE_MS)) {
             flushTaps();
@@ -83,11 +84,12 @@ abstract class VolumeKeys implements Runnable {
         }
         tapCount++;
         if (tapCount == 3) {
-            clearTaps();
+            tapCount = 0;
             chord(POWER, -POWER, POWER, -POWER, POWER, -POWER);
-            return false;
+            return -1;
         }
-        return true;
+        long remaining = (firstTapAt + TRIPLE_MS) - t;
+        return remaining > 0 ? remaining : 0;
     }
 
     private void flushTaps() {
@@ -100,10 +102,6 @@ abstract class VolumeKeys implements Runnable {
         }
         tapCount = 0;
         chord(changes);
-    }
-
-    private void clearTaps() {
-        tapCount = 0;
     }
 
     @Override public void run() {
@@ -123,10 +121,10 @@ abstract class VolumeKeys implements Runnable {
     }
 
     void cancel() {
-        if (state == State.PENDING || (state == State.IDLE && tapCount > 0)) delay(false);
+        if (state == State.PENDING || (state == State.IDLE && tapCount > 0)) delay(-1);
         release(upHeld);
         upHeld = downHeld = false;
-        clearTaps();
+        flushTaps();
         state = State.IDLE;
     }
 }
