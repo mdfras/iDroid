@@ -18,8 +18,8 @@ abstract class VolumeKeys implements Runnable {
     private enum State { IDLE, PENDING, VOLUME, SCREENSHOT, DRAIN }
     private State state = State.IDLE;
     private boolean upHeld, downHeld;
-    private boolean lastTapUp;
-    private long lastTapAt;
+    private boolean tapUp;
+    private long firstTapAt;
     private int tapCount;
 
     void handle(boolean up, boolean down, boolean canceled, boolean defer) {
@@ -29,21 +29,27 @@ abstract class VolumeKeys implements Runnable {
             if (!upHeld && !downHeld) state = State.IDLE;
             return;
         }
-        if (state == State.PENDING) delay(false);
+        if (state == State.PENDING || (state == State.IDLE && tapCount > 0)) delay(false);
         if (!down) {
-            if (state == State.PENDING && !canceled) {
-                if (defer && recordTapIsTriple(up)) {
-                    chord(POWER, -POWER, POWER, -POWER, POWER, -POWER);
+            boolean scheduleFlush = false;
+            if (state == State.PENDING) {
+                if (!canceled) {
+                    if (defer) {
+                        scheduleFlush = handleTap(up);
+                    } else {
+                        int usage = up ? VOLUME_UP : VOLUME_DOWN;
+                        chord(usage, -usage);
+                    }
                 } else {
-                    int usage = up ? VOLUME_UP : VOLUME_DOWN;
-                    chord(usage, -usage);
+                    clearTaps();
                 }
             } else {
                 release(up);
             }
             state = upHeld || downHeld ? State.DRAIN : State.IDLE;
+            if (scheduleFlush && state == State.IDLE) delay(true);
         } else if (upHeld && downHeld) {
-            tapCount = 0;
+            flushTaps();
             // A late second button can arrive after volume has started. Never leave
             // volume down held with power: iOS would show its emergency slider.
             if (state == State.VOLUME && !up) {
@@ -57,31 +63,56 @@ abstract class VolumeKeys implements Runnable {
             }
             state = State.SCREENSHOT;
         } else {
+            if (defer && tapCount > 0 && (tapUp != up || (now() - firstTapAt) > TRIPLE_MS)) {
+                flushTaps();
+            }
             // A lone volume press would put the volume indicator in the screenshot (#2481).
             state = State.PENDING;
             if (defer) delay(true); else run();
         }
     }
 
-    private boolean recordTapIsTriple(boolean up) {
+    private boolean handleTap(boolean up) {
         long t = now();
-        if (tapCount > 0 && lastTapUp == up && (t - lastTapAt) <= TRIPLE_MS) {
-            tapCount++;
-        } else {
-            tapCount = 1;
-            lastTapUp = up;
+        if (tapCount > 0 && (tapUp != up || (t - firstTapAt) > TRIPLE_MS)) {
+            flushTaps();
         }
-        lastTapAt = t;
+        if (tapCount == 0) {
+            tapUp = up;
+            firstTapAt = t;
+        }
+        tapCount++;
         if (tapCount == 3) {
-            tapCount = 0;
-            return true;
+            clearTaps();
+            chord(POWER, -POWER, POWER, -POWER, POWER, -POWER);
+            return false;
         }
-        return false;
+        return true;
+    }
+
+    private void flushTaps() {
+        if (tapCount == 0) return;
+        int usage = tapUp ? VOLUME_UP : VOLUME_DOWN;
+        int[] changes = new int[tapCount * 2];
+        for (int i = 0; i < tapCount; i++) {
+            changes[i * 2] = usage;
+            changes[i * 2 + 1] = -usage;
+        }
+        tapCount = 0;
+        chord(changes);
+    }
+
+    private void clearTaps() {
+        tapCount = 0;
     }
 
     @Override public void run() {
+        if (state == State.IDLE) {
+            flushTaps();
+            return;
+        }
         if (state != State.PENDING) return;
-        tapCount = 0;
+        flushTaps();
         state = State.VOLUME;
         key(upHeld ? VOLUME_UP : VOLUME_DOWN, true);
     }
@@ -92,10 +123,10 @@ abstract class VolumeKeys implements Runnable {
     }
 
     void cancel() {
-        if (state == State.PENDING) delay(false);
+        if (state == State.PENDING || (state == State.IDLE && tapCount > 0)) delay(false);
         release(upHeld);
         upHeld = downHeld = false;
-        tapCount = 0;
+        clearTaps();
         state = State.IDLE;
     }
 }
