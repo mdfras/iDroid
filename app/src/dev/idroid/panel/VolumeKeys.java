@@ -5,6 +5,7 @@ package dev.idroid.panel;
 /** Android keeps the power key. Both volume buttons together take an iOS screenshot. */
 abstract class VolumeKeys implements Runnable {
     static final int CHORD_MS = 150;
+    static final int TRIPLE_MS = 450;
     // HID Usage Tables, Consumer page.
     static final int POWER = 0x30, VOLUME_UP = 0xE9, VOLUME_DOWN = 0xEA;
 
@@ -12,10 +13,14 @@ abstract class VolumeKeys implements Runnable {
     abstract void key(int usage, boolean down);
     // One outbox entry. Negative usages release the key.
     abstract void chord(int... changes);
+    long now() { return System.nanoTime() / 1_000_000L; }
 
     private enum State { IDLE, PENDING, VOLUME, SCREENSHOT, DRAIN }
     private State state = State.IDLE;
     private boolean upHeld, downHeld;
+    private boolean lastTapUp;
+    private long lastTapAt;
+    private int tapCount;
 
     void handle(boolean up, boolean down, boolean canceled, boolean defer) {
         if ((up ? upHeld : downHeld) == down) return;
@@ -27,13 +32,18 @@ abstract class VolumeKeys implements Runnable {
         if (state == State.PENDING) delay(false);
         if (!down) {
             if (state == State.PENDING && !canceled) {
-                int usage = up ? VOLUME_UP : VOLUME_DOWN;
-                chord(usage, -usage);
+                if (defer && recordTapIsTriple(up)) {
+                    chord(POWER, -POWER, POWER, -POWER, POWER, -POWER);
+                } else {
+                    int usage = up ? VOLUME_UP : VOLUME_DOWN;
+                    chord(usage, -usage);
+                }
             } else {
                 release(up);
             }
             state = upHeld || downHeld ? State.DRAIN : State.IDLE;
         } else if (upHeld && downHeld) {
+            tapCount = 0;
             // A late second button can arrive after volume has started. Never leave
             // volume down held with power: iOS would show its emergency slider.
             if (state == State.VOLUME && !up) {
@@ -53,8 +63,25 @@ abstract class VolumeKeys implements Runnable {
         }
     }
 
+    private boolean recordTapIsTriple(boolean up) {
+        long t = now();
+        if (tapCount > 0 && lastTapUp == up && (t - lastTapAt) <= TRIPLE_MS) {
+            tapCount++;
+        } else {
+            tapCount = 1;
+            lastTapUp = up;
+        }
+        lastTapAt = t;
+        if (tapCount == 3) {
+            tapCount = 0;
+            return true;
+        }
+        return false;
+    }
+
     @Override public void run() {
         if (state != State.PENDING) return;
+        tapCount = 0;
         state = State.VOLUME;
         key(upHeld ? VOLUME_UP : VOLUME_DOWN, true);
     }
@@ -68,6 +95,7 @@ abstract class VolumeKeys implements Runnable {
         if (state == State.PENDING) delay(false);
         release(upHeld);
         upHeld = downHeld = false;
+        tapCount = 0;
         state = State.IDLE;
     }
 }
